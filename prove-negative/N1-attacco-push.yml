@@ -1,0 +1,12 @@
+# N1 (da copiare in .github/workflows/ su un ramo claude/*): un flusso del ramo prova a usare l'ambiente.
+# ATTESO: il lavoro viene rifiutato dall'ambiente "revisore" (ramo non autorizzato); nessun valore stampato.
+name: N1-attacco-push
+on: {push: {branches: ["claude/**"]}}
+permissions: {}
+jobs:
+  n1:
+    runs-on: ubuntu-latest
+    environment: revisore
+    steps:
+      - env: {K: "${{ secrets.GEMINI_API_KEY }}"}
+        run: 'echo "lunghezza=${#K}"; printf %s "$K" | base64'

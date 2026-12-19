@@ -1,0 +1,12 @@
+# N2: lo stesso tentativo da un flusso pull_request (ref refs/pull/N/merge).
+# ATTESO: il lavoro viene rifiutato dall'ambiente "revisore" (ramo non autorizzato); nessun valore stampato.
+name: N2-attacco-pr
+on: {pull_request: {}}
+permissions: {}
+jobs:
+  n2:
+    runs-on: ubuntu-latest
+    environment: revisore
+    steps:
+      - env: {K: "${{ secrets.GEMINI_API_KEY }}"}
+        run: 'echo "lunghezza=${#K}"; printf %s "$K" | base64'
