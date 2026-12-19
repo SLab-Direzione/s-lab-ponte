@@ -175,6 +175,16 @@ def commenti_autentici(chiave, repo, n, commenti, stampa):
         m = _MARCATORE_RE.search(corpo)
         if not m:
             continue
+        # Rilievo ChatGPT del 19/12 (chiusura): il marcatore DEVE essere l'ultima
+        # cosa nel commento. Senza questo controllo, chi ha issues:write puo'
+        # ACCODARE testo dopo un marcatore gia' firmato e valido (la firma copre
+        # solo cio' che lo precede, mai verificato cosa segue): il commento
+        # resterebbe "autentico" pur mostrando al proprietario un testo diverso
+        # da quello originariamente pubblicato e firmato.
+        if corpo[m.end():].strip():
+            stampa(f"ATTENZIONE: commento {c['id']} ha testo dopo il marcatore firmato (accodato dopo la "
+                   f"pubblicazione): ignorato, non e' una revisione autentica")
+            continue
         repo_c, n_c, base_c, sha_c, esito_c, tent_c, cont_c, firma_c = m.groups()
         if repo_c != repo or int(n_c) != n:
             stampa(f"ATTENZIONE: commento {c['id']} cita repo/PR diversi da questi ({repo_c}#{n_c}): ignorato")
