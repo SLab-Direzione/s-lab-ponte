@@ -5,19 +5,34 @@ Gira SOLO dal ramo main, nel flusso privilegiato (workflow_run), con la chiave
 nell'ambiente 'revisore' limitato a main. Regola di sicurezza: il contenuto della
 richiesta di modifica e' un TESTO da leggere, mai codice da eseguire. Questo script
 non scarica, non importa e non esegue nulla della richiesta; legge il diff via API,
-legato al commit esatto (confronto base...sha), non allo stato mutabile della PR.
+legato a una coppia di commit esatta e immutabile (confronto base_sha...head_sha).
 
-Corretti dopo la revisione ChatGPT del 19/12 (P10-01..P10-06):
-- diff/file legati al commit esatto, non alla PR corrente (P10-01);
-- diff troncato non puo' mai dare GO (P10-02);
-- percorsi del giudice: aggiunta SPECIFICA.md e l'intera cartella prove/,
-  controllato anche il nome precedente nei file rinominati (P10-03);
-- il marcatore e' firmato con un secondo segreto, noto solo all'ambiente
-  protetto: un commento col marcatore ma senza firma valida non vale come
-  revisione autentica (P10-04);
-- un tentativo e' registrato PRIMA della chiamata a Gemini (commento
-  segnaposto poi completato), cosi' un errore di pubblicazione non permette
-  piu' tentativi del limite consentito (P10-05).
+Corretti dopo la prima revisione ChatGPT del 19/12 (P10-01..P10-06): vedi la
+versione precedente nella cronologia git.
+
+Corretti dopo la seconda revisione ChatGPT, stesso giorno (P1-01..P1-04):
+- P1-01 il limite restava aggirabile se la pubblicazione finale falliva
+  ripetutamente (ogni ripresa richiamava di nuovo Gemini): ora il numero di
+  tentativi e' scritto nel segnaposto PRIMA di ogni chiamata a Gemini, e oltre
+  MAX_REVISIONI non si chiama piu' il modello. La concorrenza del flusso e'
+  per numero di richiesta di modifica, non per commit, cosi' piu' commit della
+  stessa PR non possono gareggiare sul conteggio.
+- P1-02 la firma copriva solo i campi interni (testa, esito, impronte), non il
+  testo mostrato al proprietario ne' repository/PR: un flusso con issues:write
+  poteva modificare il commento pubblicato lasciando il marcatore intatto. Ora
+  la firma copre anche repository, numero della PR e un'impronta dell'intero
+  contenuto pubblicato (tutto cio' che precede il marcatore).
+- P1-03 il confronto usava il nome del ramo base (mutabile) in due chiamate
+  separate: se main avanzava fra le due, file e diff potevano riferirsi a
+  basi diverse, e una revisione restava valida anche se la base successiva
+  cambiava. Ora si fissa lo SHA esatto della base (letto una sola volta),
+  usato identico per file e diff, e incluso nella firma: se la base cambia,
+  la revisione precedente non vale piu' come "gia' fatta". Verificato anche
+  che la PR abbia main come destinazione.
+- P1-04 l'elenco dei file del confronto puo' essere troncato da GitHub a 300
+  elementi senza segnalarlo esplicitamente: un limite di dimensione sul solo
+  diff non lo copre. Ora 300 file nell'elenco sono trattati come possibile
+  troncamento (stesso trattamento del diff troncato: nessun GO automatico).
 
 Uscite: 0 lavoro svolto o niente da fare; 2 configurazione mancante (chiude in sicurezza).
 Libreria standard soltanto.
@@ -25,10 +40,11 @@ Libreria standard soltanto.
 import hashlib, hmac, json, os, re, sys, urllib.error, urllib.request
 
 MARCATORE = "slab-revisore"
-MAX_REVISIONI = 2                 # tentativi per richiesta di modifica (mandato: max 2)
+MAX_REVISIONI = 2                 # chiamate reali a Gemini per richiesta di modifica
 MAX_DIFF = 200_000                # byte di diff inviati al modello
+MAX_FILE_CONFRONTO = 300          # oltre, l'elenco di GitHub e' certamente troncato
 MAX_RISPOSTA = 60_000             # caratteri pubblicati
-# Protegge l'intera cartella prove/ (non solo oracolo/) e la specifica: P10-03.
+# Protegge l'intera cartella prove/ e la specifica (P10-03).
 PERCORSI_GIUDICE = (".github/", "tools/revisore_esterno.py", "prove/", "SPECIFICA.md", "GIUDICE")
 
 ISTRUZIONI = """Sei il revisore indipendente di S-LAB. L'autore e' un'altra IA (Claude).
@@ -127,41 +143,53 @@ def chiama_gemini(base, modello, chiave, istruzioni, utente):
         return None, "risposta non interpretabile"
 
 
+# P1-02: il marcatore porta ora repo, numero PR, base e un'impronta
+# dell'INTERO contenuto pubblicato (non solo campi interni): alterare il
+# testo del commento, anche lasciando il marcatore intatto, invalida la firma.
 _MARCATORE_RE = re.compile(
-    rf"<!-- {MARCATORE} head=([0-9a-f]{{40}}) esito=([a-z-]+) diff=([0-9a-f]{{64}}) "
-    rf"rich=([0-9a-f]{{64}}) firma=([0-9a-f]{{64}}) -->")
+    rf"<!-- {MARCATORE} repo=(\S+) n=(\d+) base=([0-9a-f]{{40}}) head=([0-9a-f]{{40}}) "
+    rf"esito=([a-z-]+) tentativi=(\d+) contenuto=([0-9a-f]{{64}}) firma=([0-9a-f]{{64}}) -->")
 
 
-def firma_di(chiave, sha, esito, impronta_diff, impronta_richiesta):
-    msg = f"{sha}|{esito}|{impronta_diff}|{impronta_richiesta}".encode()
+def firma_di(chiave, repo, n, base_sha, sha, esito, tentativi, impronta_contenuto):
+    msg = f"{repo}|{n}|{base_sha}|{sha}|{esito}|{tentativi}|{impronta_contenuto}".encode()
     return hmac.new(chiave.encode(), msg, hashlib.sha256).hexdigest()
 
 
-def marcatore(chiave, sha, esito, impronta_diff, impronta_richiesta):
-    f = firma_di(chiave, sha, esito, impronta_diff, impronta_richiesta)
-    return (f"<!-- {MARCATORE} head={sha} esito={esito} diff={impronta_diff} "
-            f"rich={impronta_richiesta} firma={f} -->")
+def marcatore(chiave, repo, n, base_sha, sha, esito, tentativi, impronta_contenuto):
+    f = firma_di(chiave, repo, n, base_sha, sha, esito, tentativi, impronta_contenuto)
+    return (f"<!-- {MARCATORE} repo={repo} n={n} base={base_sha} head={sha} "
+            f"esito={esito} tentativi={tentativi} contenuto={impronta_contenuto} firma={f} -->")
 
 
-def commenti_autentici(chiave, commenti, stampa):
-    """Solo commenti di github-actions[bot] con marcatore E firma valida.
-    Un marcatore senza firma corretta (P10-04: chiunque con issues:write puo'
-    postare un commento che SEMBRA di github-actions[bot]) non vale come
-    revisione: e' segnalato e ignorato, mai usato per contare i tentativi."""
+def commenti_autentici(chiave, repo, n, commenti, stampa):
+    """Solo commenti di github-actions[bot], per QUESTO repo e QUESTA PR, con
+    marcatore e firma valida calcolata sull'intero contenuto pubblicato.
+    Un marcatore senza firma corretta, o copiato da un'altra PR/repository,
+    non vale come revisione: e' segnalato e ignorato (P10-04, P1-02)."""
     buoni = []
     for c in commenti:
         if c["user"]["login"] != "github-actions[bot]":
             continue
-        m = _MARCATORE_RE.search(c.get("body") or "")
+        corpo = c.get("body") or ""
+        m = _MARCATORE_RE.search(corpo)
         if not m:
             continue
-        sha_c, esito_c, diff_c, rich_c, firma_c = m.groups()
-        attesa = firma_di(chiave, sha_c, esito_c, diff_c, rich_c)
+        repo_c, n_c, base_c, sha_c, esito_c, tent_c, cont_c, firma_c = m.groups()
+        if repo_c != repo or int(n_c) != n:
+            stampa(f"ATTENZIONE: commento {c['id']} cita repo/PR diversi da questi ({repo_c}#{n_c}): ignorato")
+            continue
+        prefisso = corpo[:m.start()]
+        contenuto_atteso = hashlib.sha256(prefisso.encode()).hexdigest()
+        if cont_c != contenuto_atteso:
+            stampa(f"ATTENZIONE: commento {c['id']} ha testo diverso da quello firmato (modificato dopo la "
+                   f"pubblicazione): ignorato, non e' una revisione autentica")
+            continue
+        attesa = firma_di(chiave, repo_c, n_c, base_c, sha_c, esito_c, tent_c, cont_c)
         if hmac.compare_digest(firma_c, attesa):
-            buoni.append({"id": c["id"], "head": sha_c, "esito": esito_c})
+            buoni.append({"id": c["id"], "base": base_c, "head": sha_c, "esito": esito_c, "tentativi": int(tent_c)})
         else:
-            stampa(f"ATTENZIONE: commento {c['id']} ha il marcatore ma la firma non corrisponde: "
-                   f"ignorato (non e' una revisione autentica)")
+            stampa(f"ATTENZIONE: commento {c['id']} ha il marcatore ma la firma non corrisponde: ignorato")
     return buoni
 
 
@@ -182,28 +210,40 @@ def esegui(env, stampa=print):
     candidati = [p for p in gh.get(f"commits/{sha}/pulls")
                  if p.get("state") == "open" and p["head"]["sha"] == sha
                  and (p["head"].get("repo") or {}).get("full_name") == repo
-                 and p["user"]["login"] == autore]
+                 and p["user"]["login"] == autore
+                 and p["base"]["ref"] == "main"]                       # P1-03: destinazione verificata
     if not candidati:
-        stampa(f"niente da fare: nessuna richiesta aperta di {autore} con testa {sha[:7]}")
+        stampa(f"niente da fare: nessuna richiesta aperta di {autore} verso main con testa {sha[:7]}")
         return 0
     pr = candidati[0]
-    n, base_ref = pr["number"], pr["base"]["ref"]
+    n, base_sha = pr["number"], pr["base"]["sha"]                      # P1-03: SHA fissato una sola volta
 
-    tutti_commenti = gh.tutte(f"issues/{n}/comments")
-    autentici = commenti_autentici(firma_chiave, tutti_commenti, stampa)
-    gia_fatta = [c for c in autentici if c["head"] == sha and c["esito"] != "in-corso"]
+    def leggi_commenti():
+        return commenti_autentici(firma_chiave, repo, n, gh.tutte(f"issues/{n}/comments"), stampa)
+
+    autentici = leggi_commenti()
+    gia_fatta = [c for c in autentici if c["head"] == sha and c["base"] == base_sha and c["esito"] != "in-corso"]
     if gia_fatta:
-        stampa(f"#{n}: testa {sha[:7]} gia' rivista: nessuna nuova chiamata")
+        stampa(f"#{n}: testa {sha[:7]} su base {base_sha[:7]} gia' rivista: nessuna nuova chiamata")
         return 0
-    in_corso = [c for c in autentici if c["head"] == sha and c["esito"] == "in-corso"]
-    if not in_corso and len(autentici) >= MAX_REVISIONI:
-        stampa(f"#{n}: limite di {MAX_REVISIONI} tentativi raggiunto: decide il proprietario")
+    # P1-03: una revisione precedente con la STESSA testa ma base diversa (main
+    # e' avanzato) non conta come valida: serve una nuova valutazione.
+    in_corso = [c for c in autentici if c["head"] == sha and c["base"] == base_sha and c["esito"] == "in-corso"]
+    # P1-01: il contatore e' GLOBALE per l'intera richiesta di modifica, non per
+    # singolo tentativo: il massimo "tentativi" fra TUTTI i commenti autentici
+    # di questa PR (qualunque testa/base, finalizzati o ancora in corso). Cosi'
+    # commit diversi della stessa PR, o riprese ripetute dello stesso commit
+    # dopo un errore di pubblicazione, non possono sommarsi oltre il limite.
+    tentativi_spesi = max((c["tentativi"] for c in autentici), default=0)
+    if not in_corso and tentativi_spesi >= MAX_REVISIONI:
+        stampa(f"#{n}: limite di {MAX_REVISIONI} tentativi (totali sulla PR) raggiunto: decide il proprietario")
         return 0
 
-    # P10-01: diff e file legati al commit esatto (confronto base...sha), non
-    # allo stato corrente (mutabile) della PR.
-    confronto = f"compare/{base_ref}...{sha}"
-    file_pr = gh.get(confronto)["files"]
+    # P10-01/P1-03: diff e file legati alla coppia ESATTA (base_sha, sha),
+    # entrambi SHA immutabili, nella stessa chiamata per entrambe le letture.
+    confronto = f"compare/{base_sha}...{sha}"
+    risposta_confronto = gh.get(confronto)
+    file_pr = risposta_confronto["files"]
     percorsi = set()
     for f in file_pr:
         percorsi.add(f["filename"])
@@ -211,7 +251,9 @@ def esegui(env, stampa=print):
             percorsi.add(f["previous_filename"])
     giudice = sorted(p for p in percorsi if p.startswith(PERCORSI_GIUDICE))
     diff = gh.get(confronto, accetta="application/vnd.github.diff")
-    tronco = len(diff) > MAX_DIFF
+    # P1-04: l'elenco file di GitHub Compare e' troncato a 300 senza indicarlo
+    # esplicitamente: trattarlo come materiale incompleto, stesso diff troppo grande.
+    tronco = len(diff) > MAX_DIFF or len(file_pr) >= MAX_FILE_CONFRONTO
     diff_t = diff[:MAX_DIFF].decode("utf-8", "replace")
     impronta_diff = hashlib.sha256(diff).hexdigest()
 
@@ -221,39 +263,64 @@ def esegui(env, stampa=print):
               ("\n[diff troncato]" if tronco else "") + "\n=== FINE DATI NON FIDATI ===\n")
     impronta_richiesta = hashlib.sha256((ISTRUZIONI + "\0" + utente).encode()).hexdigest()
 
-    def pubblica(esito, corpo_testo, id_esistente=None):
+    def pubblica(esito, tentativi, corpo_testo, id_esistente=None):
         righe = ["[S-LAB revisore Gemini]", "",
                  "| | |", "|---|---|",
                  f"| Modello | `{env['GEMINI_MODELLO']}` |",
                  f"| Esecuzione | `{env.get('GITHUB_RUN_ID', 'locale')}` |",
+                 f"| Repository | `{repo}` |",
+                 f"| Richiesta di modifica | #{n} |",
+                 f"| Base | `{base_sha}` |",
                  f"| Testa | `{sha}` |",
-                 f"| Base | `{base_ref}` |",
                  f"| Impronta diff | `{impronta_diff}`{' (troncato)' if tronco else ''} |",
                  f"| Impronta richiesta | `{impronta_richiesta}` |",
+                 f"| Tentativo | {tentativi}/{MAX_REVISIONI} |",
                  f"| Esito | **{esito.upper()}** |", ""]
         if esito == "incompleto":
-            righe += [f"Diff oltre {MAX_DIFF} byte: nessun verdetto automatico su materiale parziale. "
+            causa = []
+            if len(diff) > MAX_DIFF:
+                causa.append(f"diff oltre {MAX_DIFF} byte")
+            if len(file_pr) >= MAX_FILE_CONFRONTO:
+                causa.append(f"elenco file al limite di {MAX_FILE_CONFRONTO} (possibile troncamento)")
+            righe += [f"Materiale incompleto ({', '.join(causa)}): nessun verdetto automatico. "
                       "Occorre ridurre la richiesta di modifica o una decisione del proprietario.", ""]
         if giudice:
             righe += ["**Modifica a percorsi del giudice:** " + ", ".join(f"`{g}`" for g in giudice) +
                       ". Il verdetto non vale: decide il proprietario.", ""]
-        righe += [corpo_testo, "", marcatore(firma_chiave, sha, esito, impronta_diff, impronta_richiesta)]
-        corpo_finale = "\n".join(righe)
+        righe += [corpo_testo, ""]
+        prefisso = "\n".join(righe)
+        impronta_contenuto = hashlib.sha256(prefisso.encode()).hexdigest()
+        corpo_finale = prefisso + marcatore(firma_chiave, repo, n, base_sha, sha, esito, tentativi, impronta_contenuto)
         if id_esistente is not None:
             gh.modifica_commento(id_esistente, corpo_finale)
         else:
-            gh.commenta(n, corpo_finale)
+            r = gh.commenta(n, corpo_finale)
+            return r["id"]
+        return id_esistente
 
-    # P10-05: il tentativo e' registrato PRIMA della chiamata a Gemini, cosi'
-    # un errore di pubblicazione successivo non concede un tentativo in piu'
-    # del limite consentito.
+    # P1-01: la prenotazione di un tentativo e' IRREVOCABILE. Se esiste gia' un
+    # segnaposto "in-corso" per questa testa/base, significa che una precedente
+    # esecuzione ha GIA' chiamato (o stava per chiamare) Gemini per questa
+    # prenotazione, prima di fallire nel pubblicare l'esito finale. Non si
+    # richiama mai Gemini una seconda volta per la STESSA prenotazione: si
+    # chiude semplicemente come "indisponibile", senza consumare altra quota.
+    # Questo e' cio' che rende il limite reale: nessuna sequenza di errori di
+    # pubblicazione, per quanto lunga, puo' far crescere il numero di chiamate
+    # effettive oltre una per prenotazione.
     if in_corso:
-        id_commento = in_corso[0]["id"]
-        stampa(f"#{n}: riprendo il tentativo in corso (commento {id_commento})")
-    else:
-        pubblica("in-corso", "Tentativo registrato; chiamata a Gemini in corso.")
-        id_commento = commenti_autentici(firma_chiave, gh.tutte(f"issues/{n}/comments"), stampa)
-        id_commento = next(c["id"] for c in id_commento if c["head"] == sha and c["esito"] == "in-corso")
+        voce = in_corso[0]
+        id_commento, tentativo_corrente = voce["id"], voce["tentativi"]
+        stampa(f"#{n}: la prenotazione {tentativo_corrente} era gia' in corso in un'esecuzione precedente "
+               f"(commento {id_commento}): non richiamo Gemini una seconda volta, chiudo come indisponibile")
+        pubblica("indisponibile", tentativo_corrente,
+                 "Un'esecuzione precedente aveva gia' prenotato questo tentativo e chiamato (o stava per "
+                 "chiamare) Gemini, poi la pubblicazione dell'esito e' fallita. Per non superare il limite "
+                 "di chiamate consentito, questo tentativo e' chiuso senza una nuova chiamata.",
+                 id_esistente=id_commento)
+        return 0
+
+    tentativo_corrente = tentativi_spesi + 1
+    id_commento = pubblica("in-corso", tentativo_corrente, "Tentativo registrato; chiamata a Gemini in corso.")
 
     testo, stato = chiama_gemini(env.get("SLAB_GEMINI_API", "https://generativelanguage.googleapis.com"),
                                  env["GEMINI_MODELLO"], env["GEMINI_API_KEY"], ISTRUZIONI, utente)
@@ -261,14 +328,14 @@ def esegui(env, stampa=print):
         esito, corpo = "indisponibile", f"Revisore non disponibile ({stato}). Nessun nuovo tentativo automatico."
     else:
         esito, corpo = verdetto(testo).lower(), neutralizza(testo)
-    # P10-02: un diff troncato non puo' mai dare un GO automatico.
+    # P10-02/P1-04: materiale incompleto non puo' mai dare un GO automatico.
     if esito not in ("indisponibile",) and tronco:
         esito = "incompleto"
     if esito not in ("indisponibile",) and giudice:
         esito = "decide-proprietario"
 
-    pubblica(esito, corpo, id_esistente=id_commento)
-    stampa(f"#{n}: revisione pubblicata, esito {esito}")
+    pubblica(esito, tentativo_corrente, corpo, id_esistente=id_commento)
+    stampa(f"#{n}: revisione pubblicata, esito {esito}, tentativo {tentativo_corrente}/{MAX_REVISIONI}")
     return 0
 
 
