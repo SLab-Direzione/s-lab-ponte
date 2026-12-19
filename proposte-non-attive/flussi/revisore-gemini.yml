@@ -1,0 +1,49 @@
+# Flusso PRIVILEGIATO. Gira sempre dal ramo main (workflow_run), dopo "prove".
+# Regola: nulla della richiesta di modifica viene scaricato come codice o eseguito.
+# Lo script e la specifica vengono letti da main, al commit di questo flusso.
+# La chiave sta nell'ambiente "revisore", limitato al ramo main: i rami non la vedono.
+name: revisore-gemini
+on:
+  workflow_run:  # zizmor: ignore[dangerous-triggers] nessun codice della richiesta viene eseguito; dati solo via API come testo; prove negative N1-N7
+    workflows: [prove]
+    types: [completed]
+permissions: {}
+concurrency:
+  group: revisore-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+jobs:
+  revisione:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: revisore
+    name: revisione
+    permissions:
+      contents: read        # leggere script, specifica e il confronto base...sha
+      pull-requests: read   # trovare la PR associata al commit
+      issues: write         # pubblicare/modificare il commento di revisione
+    steps:
+      - name: Leggi lo script e la specifica da main (codice fidato)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA_MAIN: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for f in tools/revisore_esterno.py SPECIFICA.md; do
+            mkdir -p "fidato/$(dirname "$f")"
+            gh api -H "Accept: application/vnd.github.raw" "repos/${REPO}/contents/${f}?ref=${SHA_MAIN}" > "fidato/${f}"
+          done
+      - name: Revisione (il diff e' solo testo)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REVISORE_FIRMA_CHIAVE: ${{ secrets.REVISORE_FIRMA_CHIAVE }}  # P10-04: secondo segreto, firma il marcatore
+          GEMINI_MODELLO: ${{ vars.GEMINI_MODELLO }}
+          SLAB_AUTORE: ${{ vars.SLAB_AUTORE }}
+          SLAB_SPECIFICA: fidato/SPECIFICA.md
+        run: python3 -I fidato/tools/revisore_esterno.py

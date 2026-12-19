@@ -1,0 +1,31 @@
+# Flusso NON privilegiato: esegue il codice della richiesta di modifica.
+# Nessun segreto, nessun ambiente, token in sola lettura, nessuna azione di terzi.
+name: prove
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read  # solo lettura: nessuna scrittura dal codice non fidato
+concurrency:
+  group: prove-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  prove:
+    name: prove
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Scarica la richiesta (sola lettura, senza credenziali salvate)
+        env:
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          git init -q lavoro && cd lavoro
+          git fetch -q --depth=1 "https://github.com/${REPO}" "refs/pull/${PR}/merge"
+          git checkout -q FETCH_HEAD
+      - name: Prove
+        working-directory: lavoro
+        run: |
+          set -euo pipefail
+          python3 -I -m unittest discover -s prove -v
